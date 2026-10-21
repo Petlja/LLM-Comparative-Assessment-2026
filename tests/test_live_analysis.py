@@ -312,6 +312,128 @@ def test_participant_table_displays_missing_values_as_blanks(empty: bool) -> Non
         assert pd.isna(namespace["participant_stats"].iloc[0]["last_page"])
 
 
+@pytest.mark.parametrize(
+    "n_cases_min,n_cases_max,course_keys,expected",
+    [
+        (1, 99, None, {1: 3, 2: 2}),
+        (1, 99, [], {1: 3, 2: 2}),
+        (2, 3, None, {1: 2, 2: 1}),
+        (2, 3, ["course-a"], {1: 2, 2: 0}),
+        (1, 99, ["course-b"], {1: 1, 2: 1}),
+        (1, 0, None, {1: 0, 2: 0}),
+        (4, 99, None, {1: 0, 2: 0}),
+    ],
+)
+def test_selected_case_counts_use_group_order_and_course_filters(
+    tmp_path: Path, n_cases_min: int, n_cases_max: int,
+    course_keys: list[str] | None, expected: dict[int, int],
+) -> None:
+    helpers = run_path(
+        str(Path(__file__).parents[1] / "suvrey-analisys" / "survey_responce.py")
+    )
+    survey_path = tmp_path / "survey.json"
+    survey_path.write_text(json.dumps({"pages": [
+        {
+            "visibleIf": f"{{group}} = {group}",
+            "elements": [
+                {
+                    "type": "matrixdropdown",
+                    "name": f"TC-{case:03}__0__group-{group:02}__ranking",
+                    "rows": [{"value": "q1"}],
+                },
+                {"type": "comment", "name": f"comment-{case}-{group}"},
+            ],
+        }
+        for case, group in [(1, 1), (2, 2), (2, 1), (3, 1), (1, 2)]
+    ]}), encoding="utf-8")
+    cases_path = tmp_path / "test-cases.yml"
+    cases_path.write_text(
+        "- case_key: TC-001\n  course_key: course-b\n"
+        "- case_key: TC-002\n  course_key: course-a\n"
+        "- case_key: TC-003\n  course_key: course-a\n",
+        encoding="utf-8",
+    )
+
+    counts = helpers["selected_case_counts_by_group"](
+        survey_path, cases_path, n_cases_min=n_cases_min,
+        n_cases_max=n_cases_max, course_keys=course_keys,
+    )
+
+    assert counts == expected
+    with pytest.raises(ValueError, match="Unknown course keys"):
+        helpers["selected_case_counts_by_group"](
+            survey_path, cases_path, n_cases_min=1,
+            n_cases_max=99, course_keys=["unknown"],
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_group_table_counts_completion_independently_of_submission(empty: bool) -> None:
+    notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    group_index = next(
+        index for index, cell in enumerate(notebook["cells"])
+        if cell["cell_type"] == "code"
+        and "".join(cell["source"]).startswith("selected_cases_by_group =")
+    )
+    assert "Responses by group" in "".join(notebook["cells"][group_index - 1]["source"])
+    assert "".join(notebook["cells"][group_index - 2]["source"]).startswith(
+        "participant_stats ="
+    )
+    source = "".join(notebook["cells"][group_index]["source"])
+    rows = [] if empty else [
+        ("p01", 1, "submitted", 3, 18),
+        ("p02", 1, "draft", 3, 18),
+        ("p03", 1, "submitted", 1, 6),
+        ("p04", 1, "draft", 0, 1),
+        ("p05", 1, "not-started", 0, 0),
+        ("p06", 2, "draft", 1, 6),
+        ("p07", 10, "submitted", 0, 0),
+        ("p08", None, "submitted", 3, 18),
+    ]
+    participant_stats = pd.DataFrame(rows, columns=[
+        "participant", "group", "status", "completed_cases", "complete_rankings",
+    ]).astype({"group": "Int64"})
+    before = participant_stats.copy(deep=True)
+
+    def selected_case_counts_by_group(**kwargs) -> dict[int, int]:
+        assert kwargs == {
+            "n_cases_min": 2, "n_cases_max": 4, "course_keys": ["course-a"],
+        }
+        return {1: 3, 2: 1, 10: 0}
+
+    namespace = {
+        "participant_stats": participant_stats,
+        "selected_case_counts_by_group": selected_case_counts_by_group,
+        "n_cases_min": 2, "n_cases_max": 4, "course_keys": ["course-a"],
+    }
+    tree = ast.parse(source)
+    result = tree.body.pop()
+    assert isinstance(result, ast.Expr)
+    exec(compile(tree, "live-analisys.ipynb:groups", "exec"), namespace)
+    table = eval(
+        compile(ast.Expression(result.value), "live-analisys.ipynb:groups", "eval"),
+        namespace,
+    )
+
+    pd.testing.assert_frame_equal(participant_stats, before)
+    assert list(table.columns) == [
+        "group", "participants", "no_cases_completed", "at_least_one_case_completed",
+        "all_cases_completed", "submitted", "drafts", "not_started",
+        "completed_cases", "complete_rankings",
+    ]
+    assert not table.isna().any().any()
+    if empty:
+        assert table.empty
+    else:
+        assert table.values.tolist() == [
+            [1, 5, 2, 3, 2, 2, 2, 1, 7, 43],
+            [2, 1, 0, 1, 1, 0, 1, 0, 1, 6],
+            [10, 1, 1, 0, 0, 1, 0, 0, 0, 0],
+            ["", 1, 0, 1, 0, 1, 0, 0, 3, 18],
+        ]
+
+
 @pytest.fixture
 def timeline_cell() -> str:
     notebook_path = (
@@ -325,6 +447,219 @@ def timeline_cell() -> str:
     )
     assert cell["cell_type"] == "code"
     return "".join(cell["source"])
+
+
+@pytest.fixture
+def activity_cell() -> str:
+    notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    return "".join(next(
+        cell["source"] for cell in notebook["cells"]
+        if cell.get("id") == "participant-activity"
+    ))
+
+
+def run_activity(
+    cell: str, questions: list[dict], participants: list[dict],
+    responses: list[dict] | None = None,
+) -> dict:
+    calls = []
+    displayed = []
+
+    def fetch_api(path: str) -> list[dict]:
+        calls.append(path)
+        return questions
+
+    namespace = {
+        "pd": pd, "participants": participants, "fetch_api": fetch_api,
+        "responses": participants if responses is None else responses,
+        "display": displayed.append,
+    }
+    exec(compile(cell, "live-analisys.ipynb:activity", "exec"), namespace)
+    assert calls == ["/api/participant-questions"]
+    namespace["displayed"] = displayed
+    return namespace
+
+
+def test_activity_ranking_gap_thresholds_and_participant_isolation(activity_cell: str) -> None:
+    timestamps = [
+        "2026-10-06T08:00:00",
+        "2026-10-06T08:00:00",
+        "2026-10-06T08:19:59",
+        "2026-10-06T08:39:59",
+        "2026-10-06T11:39:58",
+        "2026-10-06T14:39:58",
+        "2026-10-07T14:39:58",
+    ]
+    questions = [
+        {
+            "token": "one", "question_name": f"TC-{i + 1:03}__0__group-01__ranking",
+            "first_answered_at": timestamp,
+        }
+        for i, timestamp in enumerate(timestamps)
+    ]
+    questions += [
+        {"token": "one", "question_name": "TC-002__comment", "first_answered_at": "2026-10-06T08:10:00"},
+        {"token": "two", "question_name": "TC-002__ranking", "first_answered_at": "2026-10-06T08:05:00"},
+        {"token": "test", "question_name": "TC-002__ranking", "first_answered_at": "invalid"},
+    ]
+    namespace = run_activity(activity_cell, questions[::-1], [
+        {"token": "two", "label": "p02"},
+        {"token": "one", "label": "p01"},
+        {"token": "test", "label": "test01"},
+    ])
+    result = namespace["participant_activity"].set_index("participant")
+    assert result.index.tolist() == ["p01", "p02"]
+    one = result.loc["p01"]
+    assert one["ranking_records"] == 7
+    assert one["active_gaps"] == 2
+    assert "active_minutes" not in result.columns
+    assert "active_minutes" not in namespace["displayed"][-1].columns
+    assert one["avg_active_gap_minutes"] == pytest.approx(1199 / 120)
+    assert one["breaks_20m_to_under_3h"] == 2
+    assert one["breaks_3h_or_more"] == 2
+    assert one["active_days_excluding_TC001"] == 2
+    assert result.loc["p02", "ranking_records"] == 1
+    assert result.loc["p02", "active_gaps"] == 0
+    assert pd.isna(result.loc["p02", "avg_active_gap_minutes"])
+    assert namespace["displayed"][-1].loc[1, "avg_active_gap_minutes"] == ""
+
+
+def test_activity_days_use_local_dates_and_any_question_except_tc001(activity_cell: str) -> None:
+    questions = [
+        {"token": "one", "question_name": "TC-001__ranking", "first_answered_at": "2026-10-05T10:00:00"},
+        {"token": "one", "question_name": "TC-001__comment", "first_answered_at": "2026-10-06T21:55:00"},
+        {"token": "one", "question_name": "TC-002__ranking", "first_answered_at": "2026-10-06T21:59:00"},
+        {"token": "one", "question_name": "TC-003__ranking", "first_answered_at": "2026-10-06T22:01:00"},
+        {"token": "one", "question_name": "TC-004__comment", "first_answered_at": "2026-10-08T10:00:00"},
+        {"token": "two", "question_name": "TC-001__ranking", "first_answered_at": "2026-10-05T10:00:00"},
+    ]
+    namespace = run_activity(activity_cell, questions, [
+        {"token": "one", "label": "p01"}, {"token": "two", "label": "p02"},
+    ])
+    result = namespace["participant_activity"].set_index("participant")
+    assert result.loc["p01", "active_days_excluding_TC001"] == 2
+    assert result.loc["p01", "avg_active_gap_minutes"] == 2
+    assert result.loc["p01", "breaks_3h_or_more"] == 1
+    assert result.loc["p02", "active_days_excluding_TC001"] == 0
+
+
+@pytest.mark.parametrize("retained_tokens", [[], ["one"], ["one", "two"]])
+def test_activity_only_includes_filtered_responses(
+    activity_cell: str, retained_tokens: list[str], capsys,
+) -> None:
+    participants = [
+        {"token": "one", "label": "p01"},
+        {"token": "two", "label": "p02"},
+    ]
+    questions = [
+        {
+            "token": token, "question_name": "TC-002__ranking",
+            "first_answered_at": "2026-10-06T08:00:00" if token in retained_tokens else "invalid",
+        }
+        for token in ["one", "two", "unregistered"]
+    ]
+    namespace = run_activity(
+        activity_cell, questions, participants,
+        responses=[{"token": token} for token in retained_tokens + ["unregistered"]],
+    )
+    assert namespace["participant_activity"]["participant"].tolist() == [
+        participant["label"] for participant in participants
+        if participant["token"] in retained_tokens
+    ]
+    assert capsys.readouterr().out == (
+        f"Totals: participants={len(retained_tokens)} | ranking_records={len(retained_tokens)} | "
+        "active_gaps=0 | avg_active_gap_minutes= | breaks_20m_to_under_3h=0 | "
+        f"breaks_3h_or_more=0 | active_participant_days_excluding_TC001={len(retained_tokens)}\n"
+    )
+
+
+@pytest.mark.parametrize("participants", [
+    [], [{"token": "one", "label": "p01"}],
+])
+def test_activity_handles_no_question_records(activity_cell: str, participants: list[dict], capsys) -> None:
+    namespace = run_activity(activity_cell, [], participants)
+    assert capsys.readouterr().out == (
+        f"Totals: participants={len(participants)} | ranking_records=0 | active_gaps=0 | "
+        "avg_active_gap_minutes= | breaks_20m_to_under_3h=0 | breaks_3h_or_more=0 | "
+        "active_participant_days_excluding_TC001=0\n"
+    )
+    result = namespace["participant_activity"]
+    assert len(result) == len(participants)
+    if participants:
+        assert "active_minutes" not in result.columns
+        assert result.loc[0, "active_days_excluding_TC001"] == 0
+        assert result.loc[0, "ranking_records"] == 0
+        assert result.loc[0, "breaks_20m_to_under_3h"] == 0
+        assert result.loc[0, "breaks_3h_or_more"] == 0
+        assert pd.isna(result.loc[0, "avg_active_gap_minutes"])
+
+
+def test_activity_prints_weighted_totals_before_table(activity_cell: str, capsys) -> None:
+    questions = [
+        {
+            "token": token, "question_name": f"TC-{i + 2:03}__ranking",
+            "first_answered_at": f"2026-10-06T{time}:00",
+        }
+        for token, times in [
+            ("one", ["08:00", "08:02", "08:06", "08:26", "11:26"]),
+            ("two", ["08:00", "08:12"]),
+            ("three", ["08:00"]),
+        ]
+        for i, time in enumerate(times)
+    ]
+    output_before_table = []
+
+    def display(table):
+        output_before_table.append(capsys.readouterr().out)
+        assert len(table) == 3
+
+    exec(compile(activity_cell, "live-analisys.ipynb:activity", "exec"), {
+        "pd": pd,
+        "responses": [{"token": token} for token in ["one", "two", "three"]],
+        "participants": [
+            {"token": token, "label": f"p{i:02}"}
+            for i, token in enumerate(["one", "two", "three"], start=1)
+        ],
+        "fetch_api": lambda path: questions,
+        "display": display,
+    })
+    assert output_before_table == [
+        "Totals: participants=3 | ranking_records=8 | active_gaps=3 | "
+        "avg_active_gap_minutes=6.00 | breaks_20m_to_under_3h=1 | breaks_3h_or_more=1 | "
+        "active_participant_days_excluding_TC001=3\n"
+    ]
+
+
+@pytest.mark.parametrize("timestamps", [
+    ["2026-10-05T23:00:00+02:00", "2026-10-06T03:59:59+02:00", "2026-10-06T04:00:00+02:00"],
+    ["2026-03-28T23:00:00+01:00", "2026-03-29T03:59:59+02:00", "2026-03-29T04:00:00+02:00"],
+    ["2026-10-24T23:00:00+02:00", "2026-10-25T03:59:59+01:00", "2026-10-25T04:00:00+01:00"],
+])
+@pytest.mark.parametrize("include_boundary", [False, True])
+def test_activity_days_start_at_four_local_time(
+    activity_cell: str, timestamps: list[str], include_boundary: bool,
+) -> None:
+    questions = [
+        {
+            "token": "one", "question_name": f"TC-{i + 2:03}__ranking",
+            "first_answered_at": timestamp,
+        }
+        for i, timestamp in enumerate(timestamps if include_boundary else timestamps[:2])
+    ]
+    namespace = run_activity(activity_cell, questions, [{"token": "one", "label": "p01"}])
+    assert namespace["participant_activity"].loc[0, "active_days_excluding_TC001"] == (
+        2 if include_boundary else 1
+    )
+
+
+@pytest.mark.parametrize("timestamp", ["invalid", None, ""])
+def test_activity_rejects_invalid_or_missing_timestamps(activity_cell: str, timestamp: str | None) -> None:
+    with pytest.raises(ValueError):
+        run_activity(activity_cell, [{
+            "token": "one", "question_name": "TC-002__ranking",
+            "first_answered_at": timestamp,
+        }], [{"token": "one", "label": "p01"}])
 
 
 def run_timeline(cell: str, questions: list[dict], participants: list[dict]) -> dict:
@@ -529,7 +864,25 @@ def test_ranking_datasets_include_case_type_columns(
 def head_to_head_cell() -> str:
     notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    ranking_source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "def chart_text(" in "".join(cell["source"])
+    )
+    helpers = ast.parse(ranking_source)
+    helpers.body = [
+        node for node in helpers.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("chart_text", "category_label", "model_color")
+        or isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id in ("CHART_TEXT", "CATEGORY_ENGLISH", "MODEL_COLORS")
+            for target in node.targets
+        )
+    ]
     return (
+        'from hashlib import sha256\nimport matplotlib.pyplot as plt\nlanguage = "en"\n'
+        + ast.unparse(helpers) + "\n"
         'comparison_models = ("Qwen/Qwen3-14B", "Qwen/Qwen3-32B")\n'
         + "".join(notebook["cells"][-1]["source"]).split("\n", 1)[1]
     )
@@ -653,3 +1006,316 @@ def test_head_to_head_reports_no_direct_comparisons(
         for axis in figure.axes:
             assert not axis.patches
             assert [text.get_text() for text in axis.texts] == ["No direct comparisons"]
+
+
+@pytest.mark.parametrize("language", ["en", "sr", "fr", ""])
+def test_chart_language_setting_validates_before_fetch(language: str) -> None:
+    notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    source = re.sub(
+        r'(?m)^language = .*', f"language = {language!r}",
+        "".join(notebook["cells"][2]["source"]),
+    )
+    calls = []
+
+    def prepare(**kwargs):
+        calls.append(kwargs)
+        return [], []
+
+    namespace = {"prepare_live_responses": prepare}
+    if language not in ("en", "sr"):
+        with pytest.raises(ValueError, match='language must be "en" or "sr"'):
+            exec(compile(source, "live-analisys.ipynb:settings", "exec"), namespace)
+        assert calls == []
+    else:
+        exec(compile(source, "live-analisys.ipynb:settings", "exec"), namespace)
+        assert namespace["language"] == language
+        assert len(calls) == 1
+        assert "language" not in calls[0]
+
+
+@pytest.fixture
+def localized_charts(monkeypatch, tmp_path: Path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    analysis_dir = Path(__file__).parents[1] / "suvrey-analisys"
+    monkeypatch.syspath_prepend(str(analysis_dir))
+    import survey_responce
+    from llm_assessment_2026.survey import RANKING_CATEGORIES
+
+    monkeypatch.setattr(survey_responce, "ANALYSIS_DIR", tmp_path / "suvrey-analisys")
+    notebook = json.loads((analysis_dir / "live-analisys.ipynb").read_text(encoding="utf-8"))
+    ranking_source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "def draw_ranking_charts(" in "".join(cell["source"])
+    )
+    head_to_head_source = "".join(notebook["cells"][-1]["source"])
+    head_to_head_source = head_to_head_source.replace(
+        'comparison_models = None # ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft")',
+        'comparison_models = ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft")',
+    )
+
+    def run(language: str, *, empty: bool = False):
+        observations = {
+            category: [survey_responce.RankingObservation(
+                "TC-001", 1, category_id,
+                ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft", "gpt-5.2"),
+            )]
+            for category_id, category in RANKING_CATEGORIES
+        } if not empty else {}
+        monkeypatch.setattr(
+            survey_responce, "extract_observations_by_case_type",
+            lambda responses, *, skip_incomplete: {
+                "total": observations, "inclusive": observations, "general": {},
+            },
+        )
+        displayed = []
+        namespace = {
+            "language": language, "pd": pd, "responses": [],
+            "rank_observations": survey_responce.rank_observations,
+            "rank_by_category": survey_responce.rank_by_category,
+            "rank_overall": survey_responce.rank_overall,
+            "Markdown": str, "display": displayed.append,
+        }
+        exec(compile(ranking_source, "live-analisys.ipynb:rankings", "exec"), namespace)
+        exec(compile(head_to_head_source, "live-analisys.ipynb:head-to-head", "exec"), namespace)
+        namespace["displayed"] = displayed
+        return namespace
+
+    return run
+
+
+@pytest.mark.parametrize("language", ["en", "sr"])
+def test_localized_ranking_and_head_to_head_charts(
+    localized_charts, language: str, tmp_path: Path,
+) -> None:
+    from llm_assessment_2026.survey import RANKING_CATEGORIES
+
+    namespace = localized_charts(language)
+    text = namespace["chart_text"]
+    category_label = namespace["category_label"]
+    source_categories = [category for _, category in RANKING_CATEGORIES]
+    expected_categories = [
+        "Accuracy of the information provided",
+        "Alignment with the course material",
+        "Suitability for the student's knowledge level and abilities",
+        "Correct use of subject-specific terminology",
+        "Clarity and naturalness of the Serbian language",
+        "Which response would you prefer to use in practice, with possible revisions?",
+    ] if language == "en" else source_categories
+    assert [category_label(category) for category in source_categories] == expected_categories
+    assert category_label("Custom criterion") == "Custom criterion"
+    assert list(namespace["rankings_by_category"]) == source_categories
+
+    displayed = namespace["displayed"]
+    ranking_figure = displayed[0]
+    assert [axis.get_title(loc="left").replace("\n", " ") for axis in ranking_figure.axes] == [
+        *expected_categories, "Overall" if language == "en" else "Ukupno",
+    ]
+    groups = ["All", "Inclusive", "General"] if language == "en" else ["Svi", "Inkluzivni", "Opšti"]
+    no_rankings = "No complete rankings yet." if language == "en" else "Još nema potpunih rangiranja."
+    assert text("no_rankings") == no_rankings
+    for axis in ranking_figure.axes:
+        labels = [label.get_text() for label in axis.texts]
+        assert all(group in labels for group in groups)
+        assert no_rankings in labels
+        assert any(label.endswith("%") for label in labels)
+    assert displayed[1::2] == [
+        f"### {category}" for category in [*expected_categories, text("overall")]
+    ]
+    for figure in displayed[2::2]:
+        for case_type, group, axis in zip(("total", "inclusive", "general"), groups, figure.axes):
+            count = 0 if case_type == "general" else (6 if figure is displayed[-1] else 1)
+            comparisons = f"{count} comparisons" if language == "en" else f"Broj poređenja: {count}"
+            assert axis.get_title() == f"{group} ({comparisons})"
+            if count:
+                suffix = f"{count} wins" if language == "en" else f"broj pobeda: {count}"
+                assert axis.get_legend().get_texts()[0].get_text() == f"Qwen/Qwen3-14B: {suffix}"
+            else:
+                assert [label.get_text() for label in axis.texts] == [text("no_comparisons")]
+    assert namespace["overall_head_to_head"].to_dict("list") == {
+        "wins_total": [6, 0], "wins_inclusive": [6, 0], "wins_general": [0, 0],
+    }
+
+    zero_scores = namespace["overall_rankings"].copy()
+    for case_type in ("total", "inclusive", "general"):
+        zero_scores[f"score_{case_type}"] = 0
+    namespace["display_ranking_charts"](zero_scores)
+    assert text("no_scores") in [
+        label.get_text() for label in displayed[-1].axes[0].texts
+    ]
+    image_path = tmp_path / f"charts-{language}.png"
+    ranking_figure.savefig(image_path)
+    assert namespace["plt"].imread(image_path).size > 0
+    assert not namespace["plt"].get_fignums()
+
+
+def test_language_switch_preserves_ranking_values(localized_charts) -> None:
+    english = localized_charts("en")
+    serbian = localized_charts("sr")
+    pd.testing.assert_frame_equal(english["overall_rankings"], serbian["overall_rankings"])
+    pd.testing.assert_frame_equal(
+        english["overall_head_to_head"], serbian["overall_head_to_head"],
+    )
+    english["language"] = "sr"
+    english["display_category_ranking_charts"](
+        english["rankings_by_category"], english["overall_rankings"],
+    )
+    assert english["displayed"][-1].axes[-1].get_title(loc="left") == "Ukupno"
+
+
+@pytest.mark.parametrize("language", ["en", "sr"])
+def test_localized_empty_charts(localized_charts, language: str) -> None:
+    namespace = localized_charts(language, empty=True)
+    assert not namespace["CHART_OUTPUT_DIR"].exists()
+    text = namespace["chart_text"]
+    assert namespace["displayed"][0] == text("no_rankings")
+    assert namespace["displayed"][-1] == text("no_model_rankings")
+    for axis in namespace["displayed"][-2].axes:
+        assert [label.get_text() for label in axis.texts] == [text("no_comparisons")]
+        assert not axis.patches
+
+
+@pytest.mark.parametrize("language", ["en", "sr"])
+def test_ranking_svg_exports_all_seven_blocks(localized_charts, language: str, monkeypatch) -> None:
+    import matplotlib as mpl
+    from xml.etree import ElementTree
+
+    monkeypatch.setitem(mpl.rcParams, "svg.fonttype", "none")
+    namespace = localized_charts(language)
+    output_dir = namespace["CHART_OUTPUT_DIR"]
+    assert output_dir.parts[-2:] == ("eval", "analisys")
+    short_names = (
+        "accuracy", "course-alignment", "student-suitability", "terminology",
+        "serbian-language", "practical-use", "overall",
+    )
+    assert {path.name for path in output_dir.iterdir()} == {
+        f"ranking_{name}_{language}.svg" for name in short_names
+    }
+    figure = namespace["displayed"][0]
+    assert figure.get_size_inches().tolist() == [8.5, 16]
+    svg_group_positions = []
+    svg_plot_bounds = []
+    svg_title_baselines = []
+    for short_name, axis in zip(short_names, figure.axes):
+        path = output_dir / f"ranking_{short_name}_{language}.svg"
+        root = ElementTree.parse(path).getroot()
+        assert root.tag == "{http://www.w3.org/2000/svg}svg"
+        assert root.attrib["width"] == "306pt"
+        assert root.attrib["height"] == "288pt"
+        svg_labels = {
+            node.text: node for node in root.iter("{http://www.w3.org/2000/svg}text")
+        }
+        plot_clip = root.find(
+            ".//{http://www.w3.org/2000/svg}clipPath/{http://www.w3.org/2000/svg}rect",
+        )
+        assert plot_clip is not None
+        svg_plot_bounds.append(plot_clip.attrib)
+        last_title_line = axis.get_title(loc="left").splitlines()[-1]
+        title_label = svg_labels[last_title_line]
+        if "y" in title_label.attrib:
+            svg_title_baselines.append(float(title_label.attrib["y"]))
+        else:
+            translation = re.fullmatch(r"translate\(\S+ (\S+)\)", title_label.attrib["transform"])
+            assert translation is not None
+            svg_title_baselines.append(float(translation.group(1)))
+        svg_group_positions.append([
+            (
+                svg_labels[namespace["chart_text"](case_type)].get("x"),
+                svg_labels[namespace["chart_text"](case_type)].get("y"),
+            )
+            for case_type in ("total", "inclusive", "general")
+        ])
+        assert axis.get_title(loc="left")
+        assert axis._left_title.get_fontsize() == 12
+        group_labels = {
+            namespace["chart_text"](key)
+            for key in ("total", "inclusive", "general", "no_rankings", "no_scores")
+        }
+        for label in axis.texts:
+            assert label.get_fontsize() == (
+                11 if label.get_text() in group_labels else 10
+            )
+        assert [
+            node.get("id") for node in root.iter()
+            if node.get("id", "").startswith("axes_")
+        ] == ["axes_1"]
+        svg = path.read_text(encoding="utf-8")
+        for title_line in axis.get_title(loc="left").splitlines():
+            assert title_line in svg
+        for case_type in ("total", "inclusive", "general"):
+            assert namespace["chart_text"](case_type) in svg
+        assert "Qwen3-14B" in svg
+        assert "font-size: 12px" in svg
+        assert "font-size: 11px" in svg
+        assert "font-size: 10px" in svg
+    assert len(figure.axes) == 7
+    assert all(positions == svg_group_positions[0] for positions in svg_group_positions)
+    assert all(bounds == svg_plot_bounds[0] for bounds in svg_plot_bounds)
+    assert all(baseline == svg_title_baselines[0] for baseline in svg_title_baselines)
+    assert len(namespace["displayed"]) == 15
+    assert not namespace["plt"].get_fignums()
+
+
+def test_ranking_svg_exports_keep_both_languages_and_overwrite(localized_charts) -> None:
+    english = localized_charts("en")
+    english_path = english["CHART_OUTPUT_DIR"] / "ranking_accuracy_en.svg"
+    english_svg = english_path.read_bytes()
+    serbian = localized_charts("sr")
+    assert len(list(serbian["CHART_OUTPUT_DIR"].glob("*.svg"))) == 14
+    assert english_path.read_bytes() == english_svg
+    english_path.write_text("stale export", encoding="utf-8")
+    english["display_category_ranking_charts"](
+        english["rankings_by_category"], english["overall_rankings"],
+    )
+    assert "<svg " in english_path.read_text(encoding="utf-8")
+    assert len(list(english["CHART_OUTPUT_DIR"].glob("*.svg"))) == 14
+
+
+@pytest.mark.parametrize("preferred_font", ["Aptos", "Not Installed SVG Preferred Font"])
+def test_first_cell_configures_svg_text_and_font_fallbacks(
+    monkeypatch, caplog, preferred_font: str,
+) -> None:
+    import logging
+    import matplotlib as mpl
+    from xml.etree import ElementTree
+
+    mpl.use("Agg")
+    import matplotlib.pyplot as plt
+
+    analysis_dir = Path(__file__).parents[1] / "suvrey-analisys"
+    monkeypatch.syspath_prepend(str(analysis_dir))
+    notebook = json.loads((analysis_dir / "live-analisys.ipynb").read_text(encoding="utf-8"))
+    source = "".join(next(
+        cell["source"] for cell in notebook["cells"] if cell["cell_type"] == "code"
+    ))
+    source = source.replace('"Aptos"', repr(preferred_font))
+    caplog.set_level(logging.WARNING, logger="matplotlib.font_manager")
+    with mpl.rc_context():
+        exec(compile(source, "live-analisys.ipynb:imports", "exec"), {})
+        assert mpl.rcParams["svg.fonttype"] == "none"
+        assert mpl.rcParams["font.family"] == ["sans-serif"]
+        assert mpl.rcParams["font.sans-serif"] == [
+            preferred_font, "Calibri", "Arial", "DejaVu Sans",
+        ]
+        figure = plt.figure()
+        try:
+            figure.text(0.1, 0.5, "SVG font test")
+            output = StringIO()
+            figure.savefig(output, format="svg")
+        finally:
+            plt.close(figure)
+        root = ElementTree.fromstring(output.getvalue())
+        label = root.find(".//{http://www.w3.org/2000/svg}text")
+        assert label is not None
+        assert label.text == "SVG font test"
+        style = label.attrib["style"]
+        assert (
+            style.index(preferred_font) < style.index("Calibri")
+            < style.index("Arial") < style.index("DejaVu Sans") < style.index("sans-serif")
+        )
+    assert not [
+        record for record in caplog.records
+        if record.name == "matplotlib.font_manager" and record.levelno >= logging.WARNING
+    ]

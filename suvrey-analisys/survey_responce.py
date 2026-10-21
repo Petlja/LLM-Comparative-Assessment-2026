@@ -38,6 +38,21 @@ def fetch_api(path: str, config: dict[str, Any] | None = None) -> Any:
         return json.load(api_response)
 
 
+def _selected_course_case_keys(
+    cases_path: str | Path, course_keys: list[str],
+) -> set[str]:
+    with open(cases_path, encoding="utf-8") as cases_file:
+        cases = yaml.safe_load(cases_file)
+    course_by_case = {case["case_key"]: case["course_key"] for case in cases}
+    unknown_course_keys = set(course_keys) - set(course_by_case.values())
+    if unknown_course_keys:
+        raise ValueError(f"Unknown course keys: {sorted(unknown_course_keys)}")
+    return {
+        case_key for case_key, course_key in course_by_case.items()
+        if course_key in course_keys
+    }
+
+
 def prepare_live_responses(
     survey_path: str | Path | None = None,
     cases_path: str | Path | None = None,
@@ -83,17 +98,7 @@ def prepare_live_responses(
         if re.match(r"^p\d{2}", str(response.get("label") or ""))
     ]
     if course_keys:
-        with open(cases_path, encoding="utf-8") as cases_file:
-            cases = yaml.safe_load(cases_file)
-        course_by_case = {case["case_key"]: case["course_key"] for case in cases}
-        available_course_keys = set(course_by_case.values())
-        unknown_course_keys = set(course_keys) - available_course_keys
-        if unknown_course_keys:
-            raise ValueError(f"Unknown course keys: {sorted(unknown_course_keys)}")
-        selected_case_keys = {
-            case_key for case_key, course_key in course_by_case.items()
-            if course_key in course_keys
-        }
+        selected_case_keys = _selected_course_case_keys(cases_path, course_keys)
         responses = [
             {
                 **response,
@@ -233,6 +238,36 @@ def _count_complete_rankings(answer: dict[str, dict[str, str]]) -> int:
         if selection.get("best") and selection.get("worst")
         and selection["best"] != selection["worst"]
     )
+
+
+def selected_case_counts_by_group(
+    survey_path: str | Path | None = None,
+    cases_path: str | Path | None = None,
+    *,
+    n_cases_min: int,
+    n_cases_max: int,
+    course_keys: list[str] | None = None,
+) -> dict[int, int]:
+    """Count assigned cases in the same analysis scope as the live responses."""
+    survey_path = SURVEY_PATH if survey_path is None else survey_path
+    cases_path = CASES_PATH if cases_path is None else cases_path
+    criteria_by_case, _ = _load_cases(survey_path)
+    selected = limit_response_cases(
+        [{"answers": dict.fromkeys(criteria_by_case)}],
+        survey_path, n_cases_max, min_cases=n_cases_min,
+    )[0]["answers"]
+    selected_case_keys = (
+        _selected_course_case_keys(cases_path, course_keys) if course_keys else None
+    )
+    counts: Counter[int] = Counter()
+    for question_name in criteria_by_case:
+        case_key, group = _ranking_question_identity(question_name)
+        counts.setdefault(group, 0)
+        if question_name in selected and (
+            selected_case_keys is None or case_key in selected_case_keys
+        ):
+            counts[group] += 1
+    return dict(counts)
 
 
 def summarize_participants(

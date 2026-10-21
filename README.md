@@ -271,6 +271,30 @@ To rank responses while they are being collected, run
 `/api/responses` from a running Simple Survey instance, includes draft responses
 but skips criteria where best or worst is not yet selected, and reads the survey
 definition from `eval/output/survey.json`.
+Set `language = "en"` (English) or `language = "sr"` (Serbian Latin) in the
+response-filter configuration cell, then rerun the ranking and head-to-head cells.
+The setting translates chart category titles, Overall and case-type labels,
+head-to-head comparison and win counts, and empty-data messages. Model names,
+underlying dataset keys, scores, and counts remain unchanged; participant tables
+and static notebook headings are not translated. The six survey criteria have
+English translations; other category titles retain their original text.
+The ranking cell also saves one SVG for each category's All/Inclusive/General
+block and one for Overall to `eval/analisys/`, without changing the combined
+notebook display. Filenames are `ranking_<short-name>_<language>.svg`, using
+`accuracy`, `course-alignment`, `student-suitability`, `terminology`,
+`serbian-language`, `practical-use`, and `overall`. Rerunning replaces the files
+for the selected language and keeps the other language's files. The export
+folder is ignored by Git; no files are written when there are no complete rankings.
+The first code cell keeps SVG labels as text and sets the chart font preference
+to Aptos, then Calibri, Arial, DejaVu Sans, and the renderer's sans-serif fallback.
+The preferences are configured as sans-serif alternatives so missing preferred
+fonts do not produce repeated font-family warnings. Actual font selection depends
+on installed fonts and the application rendering the SVG.
+Ranking charts use 12 pt titles, 11 pt case-type labels and empty-data messages,
+and 10 pt model names and percentages, in both the notebook and SVG exports.
+Individual SVGs share the same plot-area position and dimensions, reserving space
+for the tallest wrapped title so their bars and labels align when placed side by
+side. The combined notebook layout is unchanged.
 Set `ranking_method` in the ranking cell to `"borda"` (the unchanged default),
 `"plackett_luce"`, `"borda_stratified_case_group"`, or `"borda_stratified_case"`. All four methods support the category,
 Overall, Total, Inclusive, and General views.
@@ -325,6 +349,14 @@ status `not-started`, empty answers, and no saved timestamp or last page; these
 missing values are displayed as blank cells in the participant table. These
 records are not added to raw snapshots. They are excluded when
 `min_completed_cases` is greater than zero.
+The **Responses by group** table follows the participant table and summarizes
+the filtered participants per group: no cases completed, at least one case
+completed, all cases completed, submission statuses, and total completed cases
+and rankings. `all_cases_completed` requires every case assigned to that group
+within the selected case-position range and courses to be completed, regardless
+of submission status. Groups with no selected cases have zero participants
+counted as completing all cases. Participants without a group appear in a
+separate row with a blank group.
 Set `n_cases` in the fetch cell (initially `10`) to analyze only the first N case
 pages in each participant group's survey order. All matching participants remain
 included; progress counts and rankings use only answers from those pages.
@@ -346,6 +378,16 @@ The question timeline section fetches `/api/participant-questions` and displays 
 chronological question timeline for `timeline_participant` (initially `"p07"`).
 Timestamps show the first recorded appearance of each question in saved answers
 in UTC, not completion times. The timeline is not restricted by `n_cases`.
+The time and activity table uses consecutive first-appearance timestamps of
+`__ranking` questions for each participant labelled `^p\d{2}`, independently of
+response-analysis filters. It reports the mean of gaps strictly under
+20 minutes, counts breaks from 20 minutes to under 3 hours and breaks of 3 hours
+or more, and counts activity days with any question activity except `TC-001`.
+Each activity day runs from 04:00 to just before 04:00 the following morning
+in Europe/Belgrade local time, including across daylight-saving changes.
+`TC-001` is still included in the ranking-time calculation.
+The first ranking has no preceding interval; these estimates do not measure
+completion time. Participants without qualifying gaps have a blank mean.
 The final section compares two configurable models (initially `Qwen/Qwen3-14B`
 and `Qwen/Qwen3-32B`) by head-to-head win counts. Only complete criterion rankings
 containing both models in the same triplet count; whichever is ranked higher wins.
