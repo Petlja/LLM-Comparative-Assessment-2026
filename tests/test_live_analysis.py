@@ -11,19 +11,139 @@ import pandas as pd
 import pytest
 
 
+@pytest.mark.parametrize("filename", [
+    "api-data-responses.json", "api-data-participants.json", "api-data-participant-questions.json",
+])
+@pytest.mark.parametrize("contents", [None, "{invalid"])
+def test_cached_data_errors_do_not_fetch(
+    tmp_path: Path, monkeypatch, filename: str, contents: str | None,
+) -> None:
+    helpers = run_path(
+        str(Path(__file__).parents[1] / "suvrey-analisys" / "survey_responce.py")
+    )
+    load = helpers["load_cached_api"]
+
+    def unexpected_fetch(*args, **kwargs):
+        pytest.fail("Reading cached data must not access the API.")
+
+    monkeypatch.setitem(load.__globals__, "fetch_api", unexpected_fetch)
+    if contents is not None:
+        (tmp_path / filename).write_text(contents, encoding="utf-8")
+    endpoint = next(
+        endpoint for endpoint, name in helpers["API_CACHE_FILES"].items()
+        if name == filename
+    )
+    if contents is None:
+        with pytest.raises(FileNotFoundError, match="fetch_live_data"):
+            load(endpoint, tmp_path)
+    else:
+        with pytest.raises(json.JSONDecodeError):
+            load(endpoint, tmp_path)
+
+
+def test_failed_refresh_keeps_previous_cache(tmp_path: Path, monkeypatch) -> None:
+    helpers = run_path(
+        str(Path(__file__).parents[1] / "suvrey-analisys" / "survey_responce.py")
+    )
+    for filename in helpers["API_CACHE_FILES"].values():
+        (tmp_path / filename).write_text("[]", encoding="utf-8")
+
+    def fetch_api(path: str) -> list[dict]:
+        if path == "/api/participant-questions":
+            raise TimeoutError("Question timestamps unavailable")
+        return [{"token": "new", "answers": {}}]
+
+    monkeypatch.setitem(helpers["fetch_live_data"].__globals__, "fetch_api", fetch_api)
+    with pytest.raises(TimeoutError, match="Question timestamps unavailable"):
+        helpers["fetch_live_data"](tmp_path)
+    for filename in helpers["API_CACHE_FILES"].values():
+        assert (tmp_path / filename).read_text(encoding="utf-8") == "[]"
+    snapshot, = tmp_path.glob("responce-*.json")
+    assert json.loads(snapshot.read_text(encoding="utf-8")) == [{"token": "new", "answers": {}}]
+
+
+def test_notebook_recalculates_from_disk_without_config_or_api(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    analysis_dir = Path(__file__).parents[1] / "suvrey-analisys"
+    helpers = run_path(str(analysis_dir / "survey_responce.py"))
+    notebook = json.loads((analysis_dir / "live-analisys.ipynb").read_text(encoding="utf-8"))
+    question = "TC-002__0__group-01__ranking"
+    survey_path = tmp_path / "survey.json"
+    survey_path.write_text(json.dumps({"pages": [{"elements": [{
+        "type": "matrixdropdown", "name": question,
+        "rows": [{"value": "q1", "text": "Accuracy"}],
+    }]}]}), encoding="utf-8")
+    payloads = {
+        "/api/responses": [{
+            "token": "one", "label": "p99", "status": "draft", "last_page": 1,
+            "submitted_at": "2026-10-09T12:00:00",
+            "answers": {question: {"q1": {"best": "a", "worst": "c"}}},
+        }],
+        "/api/participants/": [{"token": "one", "label": "p99", "variables": {"group": 1}}],
+        "/api/participant-questions": [{
+            "token": "one", "question_name": question,
+            "first_answered_at": "2026-10-09T12:00:00",
+        }],
+    }
+    for endpoint, filename in helpers["API_CACHE_FILES"].items():
+        (tmp_path / filename).write_text(json.dumps(payloads[endpoint]), encoding="utf-8")
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("Offline recalculation must not load API settings or make requests.")
+
+    helper_globals = helpers["prepare_live_responses"].__globals__
+    monkeypatch.setitem(helper_globals, "urlopen", unexpected_network)
+    monkeypatch.setitem(helper_globals, "load_survey_config", unexpected_network)
+    monkeypatch.setitem(helper_globals, "RESPONSE_DIR", tmp_path)
+    monkeypatch.setitem(helper_globals, "SURVEY_PATH", survey_path)
+    namespace = {
+        **helpers, "pd": pd, "Markdown": str, "display": lambda value: None,
+    }
+    for cell in notebook["cells"]:
+        if cell["cell_type"] != "code":
+            continue
+        source = "".join(cell["source"])
+        source = re.sub(r"(?m)^refresh_data = .*", "refresh_data = False", source)
+        code = compile(source, "live-analisys.ipynb", "exec")
+        assert "fetch_api(" not in source
+        if "fetch_live_data()" in source:
+            assert source.startswith("refresh_data =")
+        if source.startswith(("refresh_data =", "n_cases_min =", "timeline_participant =")) or (
+            cell.get("id") == "participant-activity"
+        ):
+            exec(code, namespace)
+
+    assert namespace["responses"] == payloads["/api/responses"]
+    assert namespace["participants"] == payloads["/api/participants/"]
+    assert namespace["question_timeline"]["question_name"].tolist() == [question]
+    assert namespace["participant_activity"]["participant"].tolist() == ["p99"]
+    assert not list(tmp_path.glob("responce-*.json"))
+
+
 @pytest.mark.parametrize("min_completed_cases", [-1, 0, 2, 3, 4])
 @pytest.mark.parametrize("initial_responses", [
     [],
     [{"token": "one", "label": "p01", "answers": {"q1": "Odgovor čćš"}},
      {"token": "test", "label": "test01", "answers": {"q1": "synthetic"}}],
 ])
-def test_fetch_saves_raw_responses_and_overwrites_same_minute(
+def test_refresh_archives_and_caches_data_for_offline_recalculation(
     tmp_path: Path, monkeypatch, initial_responses: list[dict],
     min_completed_cases: int,
 ) -> None:
     notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
-    source = "".join(notebook["cells"][2]["source"])
+    source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "".join(cell["source"]).startswith("n_cases_min =")
+    )
+    refresh_source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "".join(cell["source"]).startswith("refresh_data =")
+    )
+    refresh_source = re.sub(
+        r"(?m)^refresh_data = .*", "refresh_data = False", refresh_source,
+    )
     source = re.sub(
         r"(?m)^min_completed_cases = .*",
         f"min_completed_cases = {min_completed_cases}",
@@ -38,6 +158,7 @@ def test_fetch_saves_raw_responses_and_overwrites_same_minute(
     monkeypatch.chdir(analysis_dir)
     raw_responses = initial_responses
     participants = [{"token": "excluded", "label": "test-participant"}]
+    questions = [{"token": "one", "question_name": "q1", "first_answered_at": "2026-10-09T12:00:00"}]
     calls = []
     limited_responses = []
     completed_cases = {"p01": 2, "p02": 3}
@@ -57,7 +178,11 @@ def test_fetch_saves_raw_responses_and_overwrites_same_minute(
     def urlopen(request: Request, timeout: int) -> StringIO:
         assert timeout == 30
         calls.append(request.full_url)
-        data = participants if request.full_url.endswith("/api/participants/") else raw_responses
+        data = {
+            "http://localhost/api/responses": raw_responses,
+            "http://localhost/api/participants/": participants,
+            "http://localhost/api/participant-questions": questions,
+        }[request.full_url]
         return StringIO(json.dumps(data))
 
     def limit_response_cases(responses, survey_path, n_cases, *, min_cases):
@@ -90,7 +215,10 @@ def test_fetch_saves_raw_responses_and_overwrites_same_minute(
 
     namespace = {
         "prepare_live_responses": prepare_live_responses,
+        "fetch_live_data": helper_namespace["fetch_live_data"],
     }
+    exec(compile(refresh_source, "live-analisys.ipynb:refresh", "exec"), namespace)
+    assert calls == []
     if min_completed_cases < 0:
         with pytest.raises(ValueError, match="min_completed_cases must be non-negative"):
             exec(compile(source, "live-analisys.ipynb:fetch", "exec"), namespace)
@@ -99,20 +227,41 @@ def test_fetch_saves_raw_responses_and_overwrites_same_minute(
 
     for data in [initial_responses, [{"token": "two", "label": "p02", "answers": {"q2": "updated"}}]]:
         raw_responses = data
-        exec(compile(source, "live-analisys.ipynb:fetch", "exec"), namespace)
+        exec(compile(
+            refresh_source.replace("refresh_data = False", "refresh_data = True"),
+            "live-analisys.ipynb:refresh", "exec",
+        ), namespace)
         output_dir = tmp_path / "eval" / "final-assesment"
-        snapshots = list(output_dir.iterdir())
+        snapshots = list(output_dir.glob("responce-*.json"))
         assert len(snapshots) == 1
         assert snapshots[0].name == "responce-26-10-09-13-03.json"
         assert json.loads(snapshots[0].read_text(encoding="utf-8")) == data
+        assert json.loads((output_dir / "api-data-responses.json").read_text(encoding="utf-8")) == data
+        assert json.loads((output_dir / "api-data-participants.json").read_text(encoding="utf-8")) == participants
+        assert helper_namespace["load_cached_api"]("/api/participant-questions") == questions
+        saved_files = {
+            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in output_dir.iterdir()
+        }
+        calls_before_analysis = list(calls)
+        for _ in range(2):
+            exec(compile(source, "live-analisys.ipynb:cached-analysis", "exec"), namespace)
+        assert calls == calls_before_analysis
+        assert {
+            path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in output_dir.iterdir()
+        } == saved_files
         assert namespace["responses"] == []
         assert namespace["participants"] == participants
         assert limited_responses[-1] == [
             response for response in data if response["label"].startswith("p")
             and completed_cases[response["label"]] >= min_completed_cases
         ]
-    assert calls == ["http://localhost/api/responses", "http://localhost/api/participants/"] * 2
-    assert len(summarized_responses) == (2 if min_completed_cases > 0 else 0)
+    assert calls == [
+        "http://localhost/api/responses", "http://localhost/api/participants/",
+        "http://localhost/api/participant-questions",
+    ] * 2
+    assert len(summarized_responses) == (4 if min_completed_cases > 0 else 0)
 
 
 def test_prepare_live_responses_filters_answers_by_course(
@@ -142,10 +291,10 @@ def test_prepare_live_responses_filters_answers_by_course(
         },
     }]
 
-    def fetch_api(path: str) -> list[dict]:
+    def load_cached_api(path: str, response_dir: Path) -> list[dict]:
         return raw_responses if path == "/api/responses" else []
 
-    monkeypatch.setitem(prepare_live_responses.__globals__, "fetch_api", fetch_api)
+    monkeypatch.setitem(prepare_live_responses.__globals__, "load_cached_api", load_cached_api)
     responses, _ = prepare_live_responses(
         "survey.json", cases_path, tmp_path / "snapshots",
         n_cases_min=1, n_cases_max=99, min_completed_cases=0,
@@ -178,10 +327,10 @@ def test_prepare_live_responses_empty_course_filter_keeps_all_answers(
         "answers": {"TC-001__0__group-01__ranking": {"q1": "a"}},
     }]
 
-    def fetch_api(path: str) -> list[dict]:
+    def load_cached_api(path: str, response_dir: Path) -> list[dict]:
         return raw_responses if path == "/api/responses" else []
 
-    monkeypatch.setitem(prepare_live_responses.__globals__, "fetch_api", fetch_api)
+    monkeypatch.setitem(prepare_live_responses.__globals__, "load_cached_api", load_cached_api)
     responses, _ = prepare_live_responses(
         "survey.json", tmp_path / "missing.yml",
         tmp_path / "snapshots", n_cases_min=1, n_cases_max=99,
@@ -224,8 +373,8 @@ def test_prepare_live_responses_includes_not_started_participants(
         "answers": {question: {"q1": {"best": "a", "worst": "c"}}},
     }] if has_response else []
     monkeypatch.setitem(
-        prepare.__globals__, "fetch_api",
-        lambda path: raw_responses if path == "/api/responses" else participants,
+        prepare.__globals__, "load_cached_api",
+        lambda path, response_dir: raw_responses if path == "/api/responses" else participants,
     )
 
     responses, returned_participants = prepare(
@@ -244,8 +393,7 @@ def test_prepare_live_responses_includes_not_started_participants(
           if not has_response or participant["token"] != "started")
     assert responses == expected
     assert returned_participants == participants
-    snapshot, = (tmp_path / "snapshots").glob("*.json")
-    assert json.loads(snapshot.read_text(encoding="utf-8")) == raw_responses
+    assert not (tmp_path / "snapshots").exists()
     summaries = helpers["summarize_participants"](responses, participants, survey_path)
     for response, summary in zip(responses, summaries):
         if response["status"] == "not-started":
@@ -466,12 +614,12 @@ def run_activity(
     calls = []
     displayed = []
 
-    def fetch_api(path: str) -> list[dict]:
+    def load_cached_api(path: str) -> list[dict]:
         calls.append(path)
         return questions
 
     namespace = {
-        "pd": pd, "participants": participants, "fetch_api": fetch_api,
+        "pd": pd, "participants": participants, "load_cached_api": load_cached_api,
         "responses": participants if responses is None else responses,
         "display": displayed.append,
     }
@@ -621,7 +769,7 @@ def test_activity_prints_weighted_totals_before_table(activity_cell: str, capsys
             {"token": token, "label": f"p{i:02}"}
             for i, token in enumerate(["one", "two", "three"], start=1)
         ],
-        "fetch_api": lambda path: questions,
+        "load_cached_api": lambda path: questions,
         "display": display,
     })
     assert output_before_table == [
@@ -666,14 +814,14 @@ def run_timeline(cell: str, questions: list[dict], participants: list[dict]) -> 
     calls = []
     displayed = []
 
-    def fetch_api(path: str) -> list[dict]:
+    def load_cached_api(path: str) -> list[dict]:
         calls.append(path)
         return questions
 
     namespace = {
         "pd": pd,
         "participants": participants,
-        "fetch_api": fetch_api,
+        "load_cached_api": load_cached_api,
         "Markdown": str,
         "display": displayed.append,
     }
@@ -780,7 +928,7 @@ def test_ranking_datasets_include_case_type_columns(
     import survey_responce
 
     notebook = json.loads((analysis_dir / "live-analisys.ipynb").read_text(encoding="utf-8"))
-    source = "".join(notebook["cells"][6]["source"])
+    source = "".join(notebook["cells"][8]["source"])
     source = source.replace("rank_method = rank_borda", f"rank_method = {rank_method}")
     survey_path = tmp_path / "survey.json"
     survey_path.write_text(json.dumps({"pages": [
@@ -884,7 +1032,10 @@ def head_to_head_cell() -> str:
         'from hashlib import sha256\nimport matplotlib.pyplot as plt\nlanguage = "en"\n'
         + ast.unparse(helpers) + "\n"
         'comparison_models = ("Qwen/Qwen3-14B", "Qwen/Qwen3-32B")\n'
-        + "".join(notebook["cells"][-1]["source"]).split("\n", 1)[1]
+        + next(
+            "".join(cell["source"]) for cell in notebook["cells"]
+            if "def head_to_head_dataset(" in "".join(cell["source"])
+        ).split("\n", 1)[1]
     )
 
 
@@ -908,6 +1059,158 @@ def run_head_to_head(cell: str, inclusive: dict, general: dict) -> dict:
     exec(compile(cell, "live-analisys.ipynb:head-to-head", "exec"), namespace)
     namespace["displayed"] = displayed
     return namespace
+
+
+@pytest.mark.parametrize("contents, message", [
+    ("case_key,score\nTC-001,90\n", "case_key and verdict columns"),
+    ("case_key,verdict\n", "no case verdicts"),
+    ("case_key,verdict\n,base\n", "Missing case_key"),
+    ("case_key,verdict\nTC-001,\n", "Invalid judge verdict"),
+    ("case_key,verdict\nTC-001\n", "Invalid judge verdict"),
+    ("case_key,verdict\nTC-001,unknown\n", "Invalid judge verdict"),
+    ("case_key,verdict\nTC-001,base\nTC-001,ft\n", "Duplicate judge verdict"),
+])
+def test_load_judge_case_verdicts_rejects_invalid_data(
+    tmp_path: Path, contents: str, message: str,
+) -> None:
+    helpers = run_path(
+        str(Path(__file__).parents[1] / "suvrey-analisys" / "survey_responce.py")
+    )
+    csv_path = tmp_path / "judge.csv"
+    csv_path.write_text(contents, encoding="utf-8-sig")
+    with pytest.raises(ValueError, match=message):
+        helpers["load_judge_case_verdicts"](csv_path)
+
+
+def test_load_judge_case_verdicts_uses_final_verdict_only(tmp_path: Path) -> None:
+    helpers = run_path(
+        str(Path(__file__).parents[1] / "suvrey-analisys" / "survey_responce.py")
+    )
+    csv_path = tmp_path / "judge.csv"
+    csv_path.write_text(
+        "case_key,verdict,score_gap_ft_minus_base,base_first_verdict\n"
+        "TC-001,base,50,ft\nTC-002,ft,-40,base\nTC-003,tie,20,ft\n",
+        encoding="utf-8-sig",
+    )
+    assert helpers["load_judge_case_verdicts"](csv_path) == {
+        "TC-001": "base", "TC-002": "ft", "TC-003": "tie",
+    }
+
+
+@pytest.fixture
+def judge_report(tmp_path: Path, monkeypatch, head_to_head_cell: str):
+    analysis_dir = Path(__file__).parents[1] / "suvrey-analisys"
+    monkeypatch.syspath_prepend(str(analysis_dir))
+    import survey_responce
+
+    csv_dir = tmp_path / "eval" / "output"
+    csv_dir.mkdir(parents=True)
+    (csv_dir / "judge-eval_gpt-5.4-v2_qwen3-14b-vs-ft.csv").write_text(
+        "case_key,verdict\nTC-001,base\nTC-002,ft\nTC-003,tie\nTC-004,base\n",
+        encoding="utf-8-sig",
+    )
+    notebook = json.loads((analysis_dir / "live-analisys.ipynb").read_text(encoding="utf-8"))
+    source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "judge_csv_path =" in "".join(cell["source"])
+    )
+
+    def run(rows: dict, language: str = "en") -> dict:
+        namespace = run_head_to_head(head_to_head_cell, {}, {})
+        namespace.update({
+            "comparison_models": None,
+            "ANALYSIS_DIR": tmp_path / "suvrey-analisys",
+            "observations_by_category": {
+                category: [
+                    survey_responce.RankingObservation(case_key, group, category, triplet)
+                    for case_key, group, triplet in observations
+                ]
+                for category, observations in rows.items()
+            },
+            "language": language,
+        })
+        namespace["displayed"].clear()
+        exec(compile(source, "live-analisys.ipynb:judge-verdict", "exec"), namespace)
+        return namespace
+
+    return run
+
+
+@pytest.mark.parametrize("language", ["en", "sr"])
+def test_judge_report_groups_human_wins_by_case_and_final_verdict(
+    judge_report, language: str,
+) -> None:
+    base, ft = "Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft"
+    namespace = judge_report({
+        "Accuracy": [
+            ("TC-001", 1, ("other", base, ft)),
+            ("TC-001", 2, (ft, "other", base)),
+            ("TC-002", 1, (ft, base, "other")),
+            ("TC-003", 1, ("other", ft, base)),
+            ("TC-004", 1, (base, "other", "third")),
+        ],
+        "Clarity": [("TC-001", 1, (base, ft, "other"))],
+    }, language)
+
+    assert namespace["judge_head_to_head_by_category"]["Accuracy"].to_dict("list") == {
+        "wins_base": [1, 1], "wins_ft": [0, 1], "wins_tie": [0, 1],
+    }
+    assert namespace["judge_overall_head_to_head"].to_dict("list") == {
+        "wins_base": [2, 1], "wins_ft": [0, 1], "wins_tie": [0, 1],
+    }
+    assert namespace["judge_subset_summary"].to_dict("list") == {
+        "classified_cases": [2, 1, 1],
+        "cases_with_filtered_rankings": [2, 1, 1],
+        "cases_with_direct_comparisons": [1, 1, 1],
+    }
+    assert namespace["judge_cases"].to_dict("list") == {
+        "case_key": ["TC-001", "TC-002", "TC-003", "TC-004"],
+        "verdict": ["base", "ft", "tie", "base"],
+    }
+    figures = [item for item in namespace["displayed"] if hasattr(item, "savefig")]
+    assert len(figures) == 3
+    for figure in figures:
+        assert len(figure.axes) == 3
+        for verdict, axis in zip(("base", "ft", "tie"), figure.axes):
+            assert axis.get_title().startswith(namespace["chart_text"](verdict))
+    assert len(figures[-1].axes[0].patches) == 2
+
+
+@pytest.mark.parametrize("rows", [
+    {},
+    {"Accuracy": [("TC-001", 1, ("Qwen/Qwen3-14B", "other", "third"))]},
+])
+def test_judge_report_handles_empty_subsets_and_no_direct_comparisons(
+    judge_report, rows: dict,
+) -> None:
+    namespace = judge_report(rows)
+    assert namespace["judge_overall_head_to_head"].to_dict("list") == {
+        "wins_base": [0, 0], "wins_ft": [0, 0], "wins_tie": [0, 0],
+    }
+    assert namespace["judge_subset_summary"]["cases_with_direct_comparisons"].tolist() == [0, 0, 0]
+    assert namespace["displayed"][-1] == "No complete rankings directly comparing the selected models yet."
+    figures = [item for item in namespace["displayed"] if hasattr(item, "savefig")]
+    assert all(
+        axis.texts[0].get_text() == "No direct comparisons"
+        for figure in figures for axis in figure.axes
+    )
+
+
+def test_judge_report_keeps_current_case_filter(judge_report) -> None:
+    namespace = judge_report({
+        "Accuracy": [("TC-002", 1, ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft", "other"))],
+    })
+    assert namespace["judge_subset_summary"]["cases_with_filtered_rankings"].tolist() == [0, 1, 0]
+    assert namespace["judge_overall_head_to_head"].to_dict("list") == {
+        "wins_base": [0, 0], "wins_ft": [1, 0], "wins_tie": [0, 0],
+    }
+
+
+def test_judge_report_rejects_unclassified_filtered_cases(judge_report) -> None:
+    with pytest.raises(ValueError, match="No judge verdict for filtered cases: TC-999"):
+        judge_report({
+            "Accuracy": [("TC-999", 1, ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft", "other"))],
+        })
 
 
 def test_head_to_head_counts_relative_order_and_excludes_indirect_comparisons(
@@ -948,14 +1251,15 @@ def test_head_to_head_counts_relative_order_and_excludes_indirect_comparisons(
         from matplotlib.colors import to_rgba
 
         assert len(output.axes) == 3
-        colors = {model_a: to_rgba("tab:blue"), model_b: to_rgba("tab:orange")}
+        colors = {model_a: to_rgba("#A68BD4"), model_b: to_rgba("#6436B5")}
         for case_type, axis in zip(
             ("total", "inclusive", "general"), output.axes,
         ):
             wins = dataset[f"wins_{case_type}"].sort_values(
                 ascending=False, kind="stable",
             )
-            assert axis.get_title() == f"{case_type.title()} ({wins.sum()} comparisons)"
+            label = "All" if case_type == "total" else case_type.title()
+            assert axis.get_title() == f"{label} ({wins.sum()} comparisons)"
             if wins.sum() == 0:
                 assert not axis.patches
                 assert [text.get_text() for text in axis.texts] == ["No direct comparisons"]
@@ -1009,12 +1313,15 @@ def test_head_to_head_reports_no_direct_comparisons(
 
 
 @pytest.mark.parametrize("language", ["en", "sr", "fr", ""])
-def test_chart_language_setting_validates_before_fetch(language: str) -> None:
+def test_chart_language_setting_validates_before_loading_cache(language: str) -> None:
     notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     source = re.sub(
         r'(?m)^language = .*', f"language = {language!r}",
-        "".join(notebook["cells"][2]["source"]),
+        next(
+            "".join(cell["source"]) for cell in notebook["cells"]
+            if "".join(cell["source"]).startswith("n_cases_min =")
+        ),
     )
     calls = []
 
@@ -1050,7 +1357,10 @@ def localized_charts(monkeypatch, tmp_path: Path):
         "".join(cell["source"]) for cell in notebook["cells"]
         if "def draw_ranking_charts(" in "".join(cell["source"])
     )
-    head_to_head_source = "".join(notebook["cells"][-1]["source"])
+    head_to_head_source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if "def head_to_head_dataset(" in "".join(cell["source"])
+    )
     head_to_head_source = head_to_head_source.replace(
         'comparison_models = None # ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft")',
         'comparison_models = ("Qwen/Qwen3-14B", "Qwen/Qwen3-14B-ft")',

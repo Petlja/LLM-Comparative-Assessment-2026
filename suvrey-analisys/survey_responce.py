@@ -1,3 +1,4 @@
+import csv
 import json
 import re
 from collections import Counter, defaultdict
@@ -15,6 +16,11 @@ CONFIG_PATH = ANALYSIS_DIR / "live-analisys-config.json"
 SURVEY_PATH = ANALYSIS_DIR.parent / "eval" / "output" / "survey.json"
 CASES_PATH = ANALYSIS_DIR.parent / "eval" / "test-cases.yml"
 RESPONSE_DIR = ANALYSIS_DIR.parent / "eval" / "final-assesment"
+API_CACHE_FILES = {
+    "/api/responses": "api-data-responses.json",
+    "/api/participants/": "api-data-participants.json",
+    "/api/participant-questions": "api-data-participant-questions.json",
+}
 
 
 def load_survey_config(path: str | Path | None = None) -> dict[str, Any]:
@@ -28,6 +34,28 @@ def load_responses(path: str | Path) -> list[dict[str, Any]]:
         return json.load(responses_file)
 
 
+def load_judge_case_verdicts(path: str | Path) -> dict[str, str]:
+    """Load one final base/ft/tie verdict per case from a judge CSV."""
+    verdicts: dict[str, str] = {}
+    with open(path, encoding="utf-8-sig", newline="") as judge_file:
+        reader = csv.DictReader(judge_file)
+        if not {"case_key", "verdict"}.issubset(reader.fieldnames or []):
+            raise ValueError("Judge CSV must contain case_key and verdict columns.")
+        for row in reader:
+            case_key = (row["case_key"] or "").strip()
+            verdict = (row["verdict"] or "").strip()
+            if not case_key:
+                raise ValueError(f"Missing case_key on judge CSV line {reader.line_num}.")
+            if verdict not in {"base", "ft", "tie"}:
+                raise ValueError(f"Invalid judge verdict {verdict!r} for {case_key}.")
+            if case_key in verdicts:
+                raise ValueError(f"Duplicate judge verdict for {case_key}.")
+            verdicts[case_key] = verdict
+    if not verdicts:
+        raise ValueError("Judge CSV contains no case verdicts.")
+    return verdicts
+
+
 def fetch_api(path: str, config: dict[str, Any] | None = None) -> Any:
     config = load_survey_config() if config is None else config
     request = Request(
@@ -36,6 +64,39 @@ def fetch_api(path: str, config: dict[str, Any] | None = None) -> Any:
     )
     with urlopen(request, timeout=30) as api_response:
         return json.load(api_response)
+
+
+def fetch_live_data(response_dir: str | Path | None = None) -> None:
+    """Archive raw responses and refresh the fixed-name JSON files for analysis."""
+    response_dir = Path(RESPONSE_DIR if response_dir is None else response_dir)
+    raw_responses = fetch_api("/api/responses")
+    response_dir.mkdir(parents=True, exist_ok=True)
+    response_path = response_dir / f"responce-{datetime.now():%y-%m-%d-%H-%M}.json"
+    with response_path.open("w", encoding="utf-8") as response_file:
+        json.dump(raw_responses, response_file, ensure_ascii=False, indent=2)
+
+    payloads = {"/api/responses": raw_responses}
+    for endpoint in API_CACHE_FILES:
+        if endpoint not in payloads:
+            payloads[endpoint] = fetch_api(endpoint)
+    for endpoint, filename in API_CACHE_FILES.items():
+        with (response_dir / filename).open("w", encoding="utf-8") as cache_file:
+            json.dump(payloads[endpoint], cache_file, ensure_ascii=False, indent=2)
+
+
+def load_cached_api(
+    path: str, response_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read a saved API dataset without fetching or changing the archive."""
+    response_dir = Path(RESPONSE_DIR if response_dir is None else response_dir)
+    cache_path = response_dir / API_CACHE_FILES[path]
+    try:
+        return load_responses(cache_path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Missing cached data: {cache_path}. "
+            "Run the notebook's refresh step (fetch_live_data) first."
+        ) from exc
 
 
 def _selected_course_case_keys(
@@ -63,21 +124,15 @@ def prepare_live_responses(
     min_completed_cases: int,
     course_keys: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Fetch live data, save a raw snapshot, and apply the analysis filters."""
+    """Load cached responses and participants, then apply the analysis filters."""
     if min_completed_cases < 0:
         raise ValueError("min_completed_cases must be non-negative.")
     survey_path = SURVEY_PATH if survey_path is None else survey_path
     cases_path = CASES_PATH if cases_path is None else cases_path
     response_dir = RESPONSE_DIR if response_dir is None else response_dir
 
-    raw_responses = fetch_api("/api/responses")
-    response_dir = Path(response_dir)
-    response_dir.mkdir(parents=True, exist_ok=True)
-    response_path = response_dir / f"responce-{datetime.now():%y-%m-%d-%H-%M}.json"
-    with response_path.open("w", encoding="utf-8") as response_file:
-        json.dump(raw_responses, response_file, ensure_ascii=False, indent=2)
-
-    participants = fetch_api("/api/participants/")
+    raw_responses = load_cached_api("/api/responses", response_dir)
+    participants = load_cached_api("/api/participants/", response_dir)
     responded_tokens = {response["token"] for response in raw_responses}
     responses = list(raw_responses)
     responses.extend(

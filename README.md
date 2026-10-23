@@ -267,8 +267,18 @@ The default setup reads the synthetic files under `eval/output`; change it befor
 analyzing human responses. Keep synthetic and human exports separate.
 
 To rank responses while they are being collected, run
-[`live-analisys.ipynb`](suvrey-analisys/live-analisys.ipynb) instead. It fetches
-`/api/responses` from a running Simple Survey instance, includes draft responses
+[`live-analisys.ipynb`](suvrey-analisys/live-analisys.ipynb) instead. Its optional
+refresh cell fetches `/api/responses`, `/api/participants/`, and
+`/api/participant-questions` from a running Simple Survey instance and saves
+`api-data-responses.json`, `api-data-participants.json`, and `api-data-participant-questions.json` in
+`eval/final-assesment/`, replacing the previous fixed-name files.
+Set `refresh_data = True` and run that cell once to populate or refresh the data.
+For recalculation, skip the refresh cell or set `refresh_data = False` (the default,
+also safe for Run All). All subsequent analysis, timeline, and activity cells read
+these JSON files; they do not call the API or write response archives. Missing
+cache files raise an error asking you to refresh; there is no automatic API fallback.
+API connection settings are needed only when refreshing.
+The analysis includes draft responses
 but skips criteria where best or worst is not yet selected, and reads the survey
 definition from `eval/output/survey.json`.
 Set `language = "en"` (English) or `language = "sr"` (Serbian Latin) in the
@@ -342,7 +352,9 @@ independently of the selected ranking method.
 Each fetch saves the complete, unfiltered `/api/responses` JSON to
 `eval/final-assesment/responce-YY-MM-DD-hh-mm.json`, using local time and a
 24-hour clock. Fetches in the same minute overwrite that minute's file. The folder
-is ignored by Git; these snapshots include participant tokens and are sensitive.
+is ignored by Git; both these snapshots and the fixed-name cache files include
+sensitive participant data. Refreshing keeps the raw archive behavior unchanged;
+recalculating from the cache neither creates nor overwrites an archive.
 Live analysis also includes participants whose labels match `^p\d{2}` but who
 have no response, identified by participant token. Their analysis records have
 status `not-started`, empty answers, and no saved timestamp or last page; these
@@ -388,7 +400,7 @@ in Europe/Belgrade local time, including across daylight-saving changes.
 `TC-001` is still included in the ranking-time calculation.
 The first ranking has no preceding interval; these estimates do not measure
 completion time. Participants without qualifying gaps have a blank mean.
-The final section compares two configurable models (initially `Qwen/Qwen3-14B`
+The head-to-head section compares two configurable models (initially `Qwen/Qwen3-14B`
 and `Qwen/Qwen3-32B`) by head-to-head win counts. Only complete criterion rankings
 containing both models in the same triplet count; whichever is ranked higher wins.
 It shows Total, Inclusive, and General pie charts side by side for each category and
@@ -399,6 +411,23 @@ Overall pools
 comparisons across categories, so a triplet can contribute once per answered
 criterion. Groups with no direct comparisons show a message instead of a pie.
 The charts use Matplotlib, included in the development dependencies.
+
+The **Human head-to-head wins by LLM judge verdict** section then compares
+`Qwen/Qwen3-14B` with `Qwen/Qwen3-14B-ft` separately for cases classified as
+`base`, `ft`, and `tie` by the judge. Set `judge_csv_path` in that cell; it defaults
+to `eval/output/judge-eval_gpt-5.4-v2_qwen3-14b-vs-ft.csv`. Only `case_key` and
+the final `verdict` are used, not scores or position-specific verdicts.
+The cell retains the ranking section's response and case filters and shows
+per-criterion and pooled Overall human win counts in three side-by-side panels.
+A judge `tie` is a case subset, not a human tied ranking. The summary reports
+classified case counts, cases with filtered rankings, and cases with direct
+comparisons; `judge_cases` retains the case-to-verdict classification.
+Duplicate cases, invalid verdicts, and filtered cases without a judge verdict
+raise errors instead of being silently excluded. Run the preceding ranking and
+head-to-head cells first; this report works with `comparison_models = None`.
+Keep the source CSV available locally: generated `eval/output/` data is not
+committed.
+
 Put the connection settings in `suvrey-analisys/live-analisys-config.json`, which is
 ignored by Git:
 
