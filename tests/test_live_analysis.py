@@ -5,10 +5,67 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from runpy import run_path
+from types import SimpleNamespace
 from urllib.request import Request
 
 import pandas as pd
 import pytest
+
+
+@pytest.mark.parametrize("ranking", [
+    {"q1": {"best": "model-a", "worst": "model-c"},
+     "q2": {"best": "model-b", "worst": "model-a"}},
+    {"q1": {"best": "model-b"}},
+    None,
+])
+def test_q5_export_includes_matching_rankings(tmp_path: Path, ranking) -> None:
+    notebook_path = Path(__file__).parents[1] / "suvrey-analisys" / "live-analisys.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    source = next(
+        "".join(cell["source"]) for cell in notebook["cells"]
+        if cell["cell_type"] == "code" and "q5_responses.append(" in "".join(cell["source"])
+    )
+    prefixes = ["TC-001__0__group-01", "TC-002__0__group-01"]
+    survey_path = tmp_path / "survey.json"
+    survey_path.write_text(json.dumps({"pages": [{"elements": [
+        {
+            "type": "matrixdropdown", "name": f"{prefix}__ranking",
+            "columns": [{"choices": [
+                {"text": f"LLM {letter}", "value": f"model-{letter.lower()}"}
+                for letter in "ABC"
+            ]}],
+        }
+        for prefix in prefixes
+    ]}]}), encoding="utf-8")
+    other_ranking = {"q1": {"best": "model-c", "worst": "model-b"}}
+    answers = {
+        f"{prefixes[0]}__q5": "First comment",
+        f"{prefixes[1]}__q5": "Second comment",
+        f"{prefixes[1]}__ranking": other_ranking,
+    }
+    if ranking is not None:
+        answers[f"{prefixes[0]}__ranking"] = ranking
+    exec(compile(source, "live-analisys.ipynb:q5-export", "exec"), {
+        "survey_responce": SimpleNamespace(SURVEY_PATH=survey_path, RESPONSE_DIR=tmp_path),
+        "responses": [
+            {"label": "p01", "answers": answers},
+            {"label": "p02", "answers": {
+                f"{prefixes[0]}__q5": "Another participant",
+                f"{prefixes[0]}__ranking": other_ranking,
+            }},
+            {"label": "p03", "answers": {
+                f"{prefixes[0]}__q5": "  ",
+                f"{prefixes[0]}__ranking": other_ranking,
+            }},
+        ],
+    })
+    exported = json.loads((tmp_path / "responces-q5.json").read_text(encoding="utf-8"))
+    models = {"A": "model-a", "B": "model-b", "C": "model-c"}
+    assert exported == [
+        {"q5": "First comment", "ranking": ranking, **models, "label": "p01"},
+        {"q5": "Second comment", "ranking": other_ranking, **models, "label": "p01"},
+        {"q5": "Another participant", "ranking": other_ranking, **models, "label": "p02"},
+    ]
 
 
 @pytest.mark.parametrize("filename", [
