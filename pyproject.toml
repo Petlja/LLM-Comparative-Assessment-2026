@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Test cases, survey definition, responses, and results for the 2026 LLM comparative assessment round"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
+license = { text = "MIT" }
 dependencies = [
     "click",
     "playwright",
