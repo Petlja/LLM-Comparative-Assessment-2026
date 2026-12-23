@@ -113,11 +113,24 @@ file explicitly so the data dependency is visible:
 
 ```bash
 uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m Qwen/Qwen3-14B
-uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m Qwen3-14B-t7-sft
+uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m Qwen/Qwen3-14B-ft
 uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m Qwen/Qwen3-32B
 uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m gpt-5.2
 uv run plcmp inference -c eval/output/test-cases-sysmsg.json -m nvidia/Llama-3.3-70B-Instruct-FP8
 ```
+
+`Qwen/Qwen3-14B-ft` is the `tasks-bestof` LoRA adapter from
+[AI-Assistant-Fine-Tuning](https://github.com/Petlja/AI-Assistant-Fine-Tuning)
+on top of `Qwen/Qwen3-14B`, served by vLLM under that name:
+
+```bash
+vllm serve Qwen/Qwen3-14B --enable-lora \
+  --lora-modules Qwen/Qwen3-14B-ft=./finetune-output/tasks-bestof \
+  --max-loras 1 --max-lora-rank 16 --max-model-len 40960 --reasoning-parser qwen3
+```
+
+PLCT-Server's model registry has no entry for `Qwen/Qwen3-14B-ft`. Add one with
+provider `VLLM` before running inference.
 
 For each case, model, and take, inference writes a response triplet beside the
 prepared file:
